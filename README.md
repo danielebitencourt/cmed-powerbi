@@ -45,7 +45,23 @@ Pastas geradas só na execução e **não versionadas** (ver `.gitignore`): `dad
 
 ## Execução automática (GitHub Actions)
 
-O workflow `ETL CMED Mensal` roda nos dias **1, 5, 10 e 15 de cada mês às 11:00 UTC (08:00 de Brasília)**. As execuções extras garantem a captura do arquivo mesmo que a ANVISA publique com atraso.
+O workflow `ETL CMED Mensal` roda **todos os dias às 11:23 UTC (08:23 de Brasília)**. Se a ANVISA não publicou arquivo novo, ele encerra em segundos sem baixar nada.
+
+Antes de salvar, cada preço é conferido com a planilha oficial (`validacao/validar_contra_cmed.py`). Diferença, coluna de preço ausente ou queda de mais de 20% nas linhas **interrompem a carga** e abrem uma *issue*. Coluna nova (ex.: CBS/IBS em 2027), salto de preço acima de 4× e perda de asteriscos abrem uma *issue*, sem interromper.
+
+**Reprocessar um mês:** Actions → ETL CMED Mensal → Run workflow → informe `AAAA-MM`.
+
+**Lista PIS/Cofins:** gravada por mês em `dados/processed/pis_cofins/` (chave `CODIGO_GGREM` + `COMPETENCIA`), fora da fato para não alterar o esquema do Power BI.
+
+### Monitor de ICMS
+
+O workflow `Monitor de ICMS` roda toda terça-feira. Compara a alíquota **geral** de cada UF (`icms_modal_referencia.csv`) com tabelas públicas e abre uma *issue* quando 2 ou mais fontes divergem, ou quando uma mudança de `icms_pendencias.csv` está a 45 dias de valer. Ele **nunca altera alíquotas sozinho**: a de medicamentos, em `aliquotas_icms.csv`, pode ser diferente da geral (DF: 17% × 20%).
+
+Genéricos têm 12% em SP e MG. O modelo usa uma alíquota por UF, então para genéricos nesses estados filtre `ALIQUOTA_ICMS = 12%`.
+
+Mudança que começa no meio do mês só aparece na grade mensal a partir do mês seguinte.
+
+**Testes:** `python -m pytest tests -q`
 
 A cada execução ele:
 1. Instala as dependências de `requirements.txt`.

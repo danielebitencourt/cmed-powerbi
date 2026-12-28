@@ -1,0 +1,2 @@
+UF,ALIQUOTA_NOVA,VIGENCIA_INICIO,NORMA,STATUS,OBS
+MS,19%,2027-03-11,Lei MS 6.666/2026 (DOE 11/12/2026),confirmar,"Confirmar no texto legal se medicamentos ficam mesmo em 17%. Se subirem, abrir linha nova em aliquotas_icms.csv. Depois, trocar STATUS para resolvido"
