@@ -2,14 +2,24 @@ name: ETL CMED Mensal
 
 on:
   schedule:
-    - cron: "0 11 1 * *"
-    - cron: "0 11 5 * *"
-    - cron: "0 11 10 * *"
-    - cron: "0 11 15 * *"
+    # Todos os dias, 11:23 UTC (08:23 de Brasília). A ANVISA republica a lista
+    # sem calendário fixo (ex.: 09/12 e 24/12/2026). Se não houver arquivo novo,
+    # o ETL encerra em segundos, sem baixar nada.
+    - cron: "23 11 * * *"
   workflow_dispatch:
+    inputs:
+      competencia:
+        description: "Reprocessar um mês (AAAA-MM). Vazio = lista atual"
+        required: false
+        default: ""
+      forcar:
+        description: "Processar mesmo sem lista nova"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  issues: write
 
 # Evita que duas execuções (crons próximos + dispatch manual) rodem juntas
 # e briguem no git push.
@@ -24,12 +34,12 @@ jobs:
 
     steps:
       - name: Baixar código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - name: Configurar Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: "pip"
@@ -43,18 +53,38 @@ jobs:
         run: mkdir -p dados/raw dados/processed/fato logs .github/cmed
 
       - name: Executar ETL CMED
+        id: etl
         env:
+          # Entradas passam por variável de ambiente, nunca direto no shell.
+          COMPETENCIA: ${{ inputs.competencia }}
+          FORCAR: ${{ inputs.forcar }}
           # Só necessários se você ativar alertas por e-mail via Secrets.
           EMAIL_ALERTA_ATIVO: ${{ secrets.EMAIL_ALERTA_ATIVO }}
           SMTP_REMETENTE: ${{ secrets.SMTP_REMETENTE }}
           SMTP_SENHA: ${{ secrets.SMTP_SENHA }}
           SMTP_DESTINATARIOS: ${{ secrets.SMTP_DESTINATARIOS }}
-        run: python etl_cmed.py
+        run: |
+          args=()
+          if [ -n "$COMPETENCIA" ]; then
+            [[ "$COMPETENCIA" =~ ^20[0-9]{2}-(0[1-9]|1[0-2])$ ]] || { echo "::error::Use AAAA-MM"; exit 1; }
+            args+=(--competencia "$COMPETENCIA")
+          fi
+          [ "$FORCAR" = "true" ] && args+=(--forcar)
+          python etl_cmed.py "${args[@]}"
+
+      # Confere cada preço gerado com a planilha oficial, por uma leitura
+      # independente. Qualquer diferença interrompe ANTES de salvar.
+      - name: Validar contra a lista oficial
+        if: steps.etl.outputs.processado == 'true'
+        env:
+          COMP: ${{ steps.etl.outputs.competencia }}
+        run: python validacao/validar_contra_cmed.py --competencia "$COMP" --pasta-raw "dados/raw/$COMP"
 
       # Recalcula dim_aliquota_historico.csv e fato_aliquota_mensal.csv a partir
       # de aliquotas_icms.csv, para o histórico acompanhar a nova competência.
-      # Uma falha aqui não impede salvar os preços já processados.
+      # Uma falha aqui não impede salvar os preços, mas o último passo a acusa.
       - name: Gerar histórico de alíquotas
+        id: historico
         continue-on-error: true
         run: python gerar_historico_aliquotas.py
 
@@ -65,7 +95,10 @@ jobs:
 
           # Versiona apenas os dados processados (Parquet + dimensões) e o estado.
           # Os .xlsx crus, logs e histórico ficam de fora via .gitignore.
-          git add dados/processed .github/cmed/estado.json 2>/dev/null || true
+          # Um caminho por vez: 'git add' com um caminho inexistente não adiciona nada.
+          for caminho in dados/processed .github/cmed/estado.json validacao/resultado; do
+            [ -e "$caminho" ] && git add "$caminho"
+          done
 
           # Trava de segurança: lista arquivos staged acima de 100 MB.
           # 'find -size +100M' retorna 0 mesmo sem correspondência, então é
@@ -98,4 +131,23 @@ jobs:
           done
 
           echo "Falha ao dar push após 3 tentativas." >&2
+          exit 1
+
+      - name: Avisar sobre pontos a conferir
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          URL_EXEC: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          .github/scripts/abrir_issue.sh "CMED: preços a conferir" logs/alertas.md
+          if [ "${{ job.status }}" != "success" ] || [ "${{ steps.historico.outcome }}" = "failure" ]; then
+            echo "A execução falhou. Veja o passo em vermelho: $URL_EXEC" > logs/falha.md
+            .github/scripts/abrir_issue.sh "CMED: falha na atualização" logs/falha.md
+          fi
+
+      - name: Acusar falha no histórico de alíquotas
+        if: steps.historico.outcome == 'failure'
+        run: |
+          echo "::error::Preços salvos, mas o histórico de alíquotas falhou."
           exit 1

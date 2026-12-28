@@ -45,7 +45,23 @@ Pastas geradas só na execução e **não versionadas** (ver `.gitignore`): `dad
 
 ## Execução automática (GitHub Actions)
 
-O workflow `ETL CMED Mensal` roda nos dias **1, 5, 10 e 15 de cada mês às 11:00 UTC (08:00 de Brasília)**. As execuções extras garantem a captura do arquivo mesmo que a ANVISA publique com atraso.
+O workflow `ETL CMED Mensal` roda **todos os dias às 11:23 UTC (08:23 de Brasília)**. Se a ANVISA não publicou arquivo novo, ele encerra em segundos sem baixar nada.
+
+Antes de salvar, cada preço é conferido com a planilha oficial (`validacao/validar_contra_cmed.py`). Diferença, coluna de preço ausente ou queda de mais de 20% nas linhas **interrompem a carga** e abrem uma *issue*. Coluna nova (ex.: CBS/IBS em 2027), salto de preço acima de 4× e perda de asteriscos abrem uma *issue*, sem interromper.
+
+**Reprocessar um mês:** Actions → ETL CMED Mensal → Run workflow → informe `AAAA-MM`.
+
+**Lista PIS/Cofins:** gravada por mês em `dados/processed/pis_cofins/` (chave `CODIGO_GGREM` + `COMPETENCIA`), fora da fato para não alterar o esquema do Power BI.
+
+### Monitor de ICMS
+
+O workflow `Monitor de ICMS` roda toda terça-feira. Compara a alíquota **geral** de cada UF (`icms_modal_referencia.csv`) com tabelas públicas e abre uma *issue* quando 2 ou mais fontes divergem, ou quando uma mudança de `icms_pendencias.csv` está a 45 dias de valer. Ele **nunca altera alíquotas sozinho**: a de medicamentos, em `aliquotas_icms.csv`, pode ser diferente da geral (DF: 17% × 20%).
+
+Genéricos têm 12% em SP e MG. O modelo usa uma alíquota por UF, então para genéricos nesses estados filtre `ALIQUOTA_ICMS = 12%`.
+
+Mudança que começa no meio do mês só aparece na grade mensal a partir do mês seguinte.
+
+**Testes:** `python -m pytest tests -q`
 
 A cada execução ele:
 1. Instala as dependências de `requirements.txt`.
@@ -147,6 +163,23 @@ Os arquivos podem ser lidos de uma cópia local do repositório ou direto do Git
 **Como o filtro de estado chega à fato:** dEstado → pAliquotaEstado → dAliquota → fCMED_Precos. A relação ponte↔dAliquota precisa ser **bidirecional** (Ambos); todas as outras são unidirecionais.
 
 **Por que a chave inclui a competência:** a alíquota de uma UF muda com o tempo. `2026-09|20%` liga os preços de 20% de setembro às UFs que usavam 20% *em setembro*; se em 2027 SP passar para 20%, os meses antigos continuam corretos.
+
+### Medidas de preço (obrigatório)
+
+> **Nunca coloque o campo `VALOR` direto no visual** ("Média de VALOR" / "Soma de VALOR") e não use as medidas antigas `[PF]`/`[PMC]` (que fazem `SUM`). Elas agregam **todas as competências** do filtro e mostram um preço que não existe em nenhuma lista CMED. Em 02/11/2026 isso fazia o visual de preços mostrar a média de mar/2025–set/2026: **1.232 de 1.232 células erradas** (de −0,5% a −3,6%).
+
+Use as medidas de [`powerbi/medidas_preco_vigente.dax`](powerbi/medidas_preco_vigente.dax):
+
+| Medida | Uso |
+|---|---|
+| `[Preço CMED Vigente]` | Valor do visual com `TIPO_PRECO` e `ALIQUOTA_ICMS` nas colunas. Pega só a competência mais recente do filtro; fica vazia se a célula misturar preços diferentes (ex.: subtotal de vários produtos) |
+| `[PF Vigente]` / `[PMC Vigente]` | Mesmo cálculo, fixando o tipo de preço |
+| `[Competência Vigente]` | Cartão que mostra qual lista CMED (AAAA-MM) está na tela |
+
+Cuidados no relatório:
+- **Atualize o Power BI** depois de cada execução do ETL (dia 1/5/10/15). Sem atualizar, o modelo fica na lista anterior.
+- O filtro de data **"Último 1 mês (calendário)"** exclui o mês corrente; quando a lista nova é publicada, o visual continua no mês anterior. Prefira **"Este mês"** ou deixe sem filtro de data (a medida já pega a competência mais recente).
+- Para conferir o que o Power BI está mostrando: `python validacao/validar_powerbi.py --csv export.csv --competencia AAAA-MM` (instruções no cabeçalho do script).
 
 **Comportamento esperado:**
 - Filtrando uma UF, aparecem os preços da alíquota dela naquele mês.

@@ -92,9 +92,9 @@ def _carregar_mapeamento_icms(caminho=None, ref: str = None) -> dict:
     caminho = Path(caminho) if caminho else Path(__file__).with_name("aliquotas_icms.csv")
 
     _DEFAULT = {
-        "17%": ["ES", "MS", "MT", "RS", "SC"], "18%": ["AP", "MG", "SP"],
+        "17%": ["DF", "ES", "MS", "MT", "RS", "SC"], "18%": ["AP", "MG", "SP"],
         "19%": ["AC", "GO", "PA", "SE"], "19,5%": ["PR", "RO"],
-        "20%": ["AM", "CE", "DF", "PB", "RN", "RR", "TO"],
+        "20%": ["AM", "CE", "PB", "RN", "RR", "TO"],
         "20,5%": ["AL", "BA", "PE"], "22%": ["RJ"], "22,5%": ["PI"], "23%": ["MA"],
     }
     if not caminho.exists():
@@ -390,9 +390,72 @@ def salvar_estado(config: dict, estado: dict) -> None:
     logging.info(f"Estado salvo: {caminho}")
 
 
+# Alertas que NÃO impedem a carga, mas precisam de um olhar humano. O workflow
+# lê logs/alertas.md e abre uma issue no GitHub (que chega por e-mail).
+ALERTAS: list = []
+
+
+def alertar(mensagem: str) -> None:
+    logging.warning(mensagem)
+    ALERTAS.append(mensagem)
+
+
+def gravar_alertas(config: dict) -> None:
+    caminho = Path(config["diretorio_log"]) / "alertas.md"
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    caminho.write_text("".join(f"- {a}\n" for a in ALERTAS), encoding="utf-8")
+
+
+def publicar_saida(**valores) -> None:
+    """Repassa resultados aos próximos passos do GitHub Actions."""
+    destino = os.getenv("GITHUB_OUTPUT")
+    if destino:
+        with open(destino, "a", encoding="utf-8") as f:
+            f.writelines(f"{k}={v}\n" for k, v in valores.items())
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # 1. EXTRAÇÃO — Download dos arquivos CMED
 # ═══════════════════════════════════════════════════════════════════════
+
+
+def identificador_lista(link: Optional[str]) -> Optional[str]:
+    """'…/lista_pmc_20261224_112947124.xlsx/@@download/file' -> '20261224_112947124'.
+
+    É o carimbo da publicação: muda sempre que a ANVISA troca o arquivo.
+    None quando o link não traz o nome (ex.: resolveuid/<uuid>).
+    """
+    m = re.search(r"_(20\d{6}_\d+)", link or "")
+    return m.group(1) if m else None
+
+
+def obter_links_historicos(config: dict, competencia: str) -> dict:
+    """Links PMC e PMVG de uma competência antiga, na página de edições anteriores."""
+    url = config["url_cmed"].rstrip("/") + "/anos-anteriores"
+    sessao = config.get("_sessao") or criar_sessao_http(config)
+    resp = sessao.get(url, timeout=(20, config["timeout_segundos"]))
+    resp.raise_for_status()
+    links = extrair_links_historicos(resp.text, competencia, url)
+    faltam = [t for t, l in links.items() if not l]
+    if faltam:
+        raise RuntimeError(f"Lista(s) {faltam} de {competencia} não encontrada(s) em {url}")
+    return links
+
+
+def extrair_links_historicos(html: str, competencia: str, base: str) -> dict:
+    aaaamm = competencia.replace("-", "")
+    padroes = {
+        "PMC": rf"(?:lista_pmc|xls_conformidade_site)_+{aaaamm}\d{{2}}_\d+",
+        "PF": rf"(?:lista_pmvg|xls_conformidade_gov)_+{aaaamm}\d{{2}}_\d+",
+    }
+    hrefs = [a["href"] for a in BeautifulSoup(html, "html.parser").find_all("a", href=True)]
+    links = {}
+    for tipo, padrao in padroes.items():
+        achados = [h for h in hrefs if re.search(padrao, h, re.I)]
+        # Se houver mais de uma edição no mês, vale a publicada por último.
+        achados.sort(key=lambda h: identificador_lista(h) or "")
+        links[tipo] = urljoin(base, achados[-1]) if achados else None
+    return links
 
 
 def obter_links_cmed(config: dict) -> dict:
@@ -908,6 +971,86 @@ def detectar_colunas_preco(df: pd.DataFrame, tipo_preco: str) -> list:
             encontradas.append(col)
     return encontradas
 
+RE_COLUNA_PRECO = re.compile(r"^(PF|PMC|PMVG)\s+(SEM IMPOSTOS?|\d+(?:,\d+)?%)(\s+ALC)?$")
+RE_COLUNA_TRIBUTO = re.compile(r"\b(PF|PMC|PMVG|CBS|IBS|CAPV|REDU[CÇ][AÃ]O|ENQUADRAMENTO)\b")
+
+
+def conferir_colunas_preco(df: pd.DataFrame, tipo_preco: str) -> None:
+    """Protege contra mudança de layout (ex.: tabela de 2027 com CBS/IBS).
+
+    - Falta alguma alíquota esperada: interrompe, para não gravar mês incompleto.
+    - Aparece coluna de preço/tributo desconhecida: avisa, em vez de ignorar.
+    """
+    normalizadas = [_normalizar_texto_cabecalho(c) for c in df.columns]
+    esperadas = {_normalizar_texto_cabecalho(c)
+                 for c in (COLUNAS_PMC if tipo_preco == "PMC" else COLUNAS_PF)}
+    faltam = sorted(esperadas - set(normalizadas))
+    if faltam:
+        raise ValueError(
+            f"Lista {tipo_preco}: colunas de preço ausentes {faltam}. A CMED mudou o "
+            "layout; nada foi gravado."
+        )
+    novas = [n for n in normalizadas
+             if RE_COLUNA_TRIBUTO.search(n) and not RE_COLUNA_PRECO.match(n)]
+    novas += [n for n in normalizadas
+              if n.startswith(tipo_preco + " ") and RE_COLUNA_PRECO.match(n)
+              and "ALC" not in n and n not in esperadas]
+    if novas:
+        alertar(f"Lista {tipo_preco}: coluna(s) de preço/tributo que o ETL ainda não "
+                f"importa: {sorted(set(novas))}")
+
+
+def extrair_pis_cofins(competencia: str, *dfs_raw: pd.DataFrame) -> pd.DataFrame:
+    """Lista de concessão de crédito PIS/Cofins (positiva/negativa/neutra) por GGREM."""
+    partes = []
+    for df in dfs_raw:
+        col = next((c for c in df.columns
+                    if "LISTA DE CONCESSAO" in _sem_acento(_normalizar_texto_cabecalho(c))), None)
+        if col is not None:
+            partes.append(pd.DataFrame({
+                "CODIGO_GGREM": df["CÓDIGO GGREM"].map(normalizar_ggrem),
+                "LISTA_PIS_COFINS": df[col].astype("string").str.strip(),
+            }))
+    if not partes:
+        alertar(f"{competencia}: coluna 'Lista de Concessão de Crédito Tributário "
+                "(PIS/Cofins)' não encontrada nas listas.")
+        return pd.DataFrame()
+    out = pd.concat(partes, ignore_index=True).dropna(subset=["CODIGO_GGREM"])
+    out = out.drop_duplicates("CODIGO_GGREM").sort_values("CODIGO_GGREM", ignore_index=True)
+    out.insert(0, "COMPETENCIA", competencia)
+    return out
+
+
+def comparar_com_anterior(df_fato: pd.DataFrame, diretorio: str) -> None:
+    """Compara com o arquivo já versionado (mesmo mês ou, se não houver, o anterior).
+
+    Queda de mais de 20% nas linhas interrompe a carga. Preço que mais que
+    quadruplica ou cai mais de 75% só gera alerta, para conferência manual.
+    """
+    comp = df_fato["COMPETENCIA"].iloc[0]
+    anteriores = [f for f in sorted((Path(diretorio) / "fato").glob("fato_precos_*.parquet"))
+                  if f.stem[-7:] <= comp]
+    if not anteriores:
+        return
+    ant = pd.read_parquet(anteriores[-1], columns=[
+        "CHAVE_PRODUTO", "TIPO_PRECO", "ALIQUOTA_ICMS", "VALOR", "FLAG_ASTERISCO"])
+    if len(df_fato) < 0.8 * len(ant):
+        raise ValueError(f"{comp}: {len(df_fato)} preços contra {len(ant)} em "
+                         f"{anteriores[-1].name}. Queda anormal; nada foi gravado.")
+    for tipo in ("PMC", "PF"):
+        antes = ant.loc[ant.TIPO_PRECO == tipo, "FLAG_ASTERISCO"].sum()
+        agora = df_fato.loc[df_fato.TIPO_PRECO == tipo, "FLAG_ASTERISCO"].sum()
+        if antes and agora < 0.5 * antes:
+            alertar(f"{comp}: marcações de asterisco em {tipo} caíram de {antes} para {agora}.")
+    chave = ["CHAVE_PRODUTO", "TIPO_PRECO"]
+    a = ant[ant.ALIQUOTA_ICMS == "18%"].drop_duplicates(chave).set_index(chave).VALOR
+    b = df_fato[df_fato.ALIQUOTA_ICMS == "18%"].drop_duplicates(chave).set_index(chave).VALOR
+    razao = (b / a).dropna()
+    for (produto, tipo), x in razao[(razao > 4) | (razao < 0.25)].items():
+        alertar(f"{comp}: {tipo} 18% de {produto} foi de R$ {a[(produto, tipo)]:.2f} para "
+                f"R$ {b[(produto, tipo)]:.2f}. Conferir na lista oficial.")
+
+
 def normalizar_ggrem(valor) -> Optional[str]:
     """Normaliza o CÓDIGO GGREM para casar fato × dim_medicamento.
 
@@ -971,6 +1114,8 @@ def processar_tabela_precos(
     competencia = extrair_competencia_do_arquivo(caminho)
     data_carga = datetime.now()
     logging.info(f"Processando {tipo_preco} — competência: {competencia}")
+
+    conferir_colunas_preco(df, tipo_preco)
 
     # ── Tratar EANs ────────────────────────────────────────────────
     for col_ean in ["EAN 1", "EAN 2", "EAN 3"]:
@@ -1047,6 +1192,15 @@ def processar_tabela_precos(
                 })
 
     df_resultado = pd.DataFrame(registros)
+
+    # Uma linha por produto × tipo × alíquota (ocorreu repetição em 2026-05).
+    chave = ["CHAVE_PRODUTO", "TIPO_PRECO", "ALIQUOTA_ICMS"]
+    repetidas = df_resultado.duplicated(chave)
+    if repetidas.any():
+        if df_resultado.groupby(chave)["VALOR"].nunique().gt(1).any():
+            raise ValueError(f"{tipo_preco} {competencia}: mesmo produto com preços diferentes.")
+        logging.warning(f"{tipo_preco}: {int(repetidas.sum())} linha(s) repetida(s) removida(s).")
+        df_resultado = df_resultado[~repetidas].reset_index(drop=True)
     logging.info(
         f"{tipo_preco} processado: {len(df_resultado)} registros "
         f"({len(df)} linhas originais)."
@@ -1193,6 +1347,7 @@ def exportar_para_powerbi(
     df_calendario: pd.DataFrame,
     diretorio: str,
     modo_historico: bool = True,
+    reprocesso_antigo: bool = False,
 ) -> dict:
     """
     Exporta dados prontos para o Power BI.
@@ -1251,8 +1406,12 @@ def exportar_para_powerbi(
     caminho_med = dir_saida / "dim_medicamento.csv"
     if caminho_med.exists():
         df_med_existente = pd.read_csv(caminho_med, dtype=str, encoding=encoding)
-        df_medicamento = pd.concat([df_med_existente, df_medicamento], ignore_index=True)
-        # keep="last": o cadastro mais recente (deste mês) prevalece sobre o antigo.
+        # keep="last": o cadastro mais recente prevalece. Ao reprocessar um mês
+        # antigo, o cadastro que já está no arquivo é o mais novo e vence.
+        partes = [df_med_existente, df_medicamento]
+        if reprocesso_antigo:
+            partes.reverse()
+        df_medicamento = pd.concat(partes, ignore_index=True)
         df_medicamento.drop_duplicates(subset=["CHAVE_PRODUTO"], keep="last", inplace=True)
     df_medicamento.to_csv(caminho_med, index=False, encoding=encoding)
     arquivos["dim_medicamento"] = caminho_med
@@ -1282,7 +1441,8 @@ def main():
     """Orquestrador principal do ETL CMED."""
     parser = argparse.ArgumentParser(description="ETL CMED → Power BI")
     parser.add_argument("--config", default="config.yaml", help="Caminho do config.yaml")
-    parser.add_argument("--competencia", default=None, help="Competência forçada (YYYY-MM)")
+    parser.add_argument("--competencia", default=None, help="Reprocessar uma competência (YYYY-MM)")
+    parser.add_argument("--forcar", action="store_true", help="Processa mesmo sem lista nova")
     args = parser.parse_args()
 
     config = carregar_config(args.config)
@@ -1300,11 +1460,23 @@ def main():
     try:
         # 1. Obter links
         links = obter_links_cmed(config)
+        ids = {t: identificador_lista(l) for t, l in links.items()}
+        competencia_atual = extrair_competencia_do_arquivo(Path(f"_{ids['PMC'] or ''}"))
+        if args.competencia and args.competencia != competencia_atual:
+            links = obter_links_historicos(config, args.competencia)
+            ids = {t: identificador_lista(l) for t, l in links.items()}
 
         if not links.get("PMC"):
             raise RuntimeError("Link do arquivo PMC não encontrado na página CMED.")
         if not links.get("PF"):
             raise RuntimeError("Link do arquivo PF/PMVG não encontrado na página CMED.")
+
+        # Lista já processada: encerra sem baixar nem gerar commit.
+        if (not args.forcar and not args.competencia and all(ids.values())
+                and ids == estado.get("listas")):
+            logging.info(f"Sem lista nova na ANVISA (última: {ids}). Nada a fazer.")
+            publicar_saida(processado="false")
+            return
 
         # 2. Download
         arquivo_pmc = baixar_arquivo_cmed(
@@ -1317,6 +1489,10 @@ def main():
         # 3. Leitura
         df_raw_pmc = ler_arquivo_cmed(arquivo_pmc)
         df_raw_pf = ler_arquivo_cmed(arquivo_pf)
+        competencia = extrair_competencia_do_arquivo(arquivo_pmc)
+        if extrair_competencia_do_arquivo(arquivo_pf) != competencia:
+            raise RuntimeError(f"PMC e PF são de meses diferentes: {arquivo_pmc.name} × {arquivo_pf.name}")
+        reprocesso_antigo = competencia < estado.get("ultima_competencia", "")
 
         # 4. Processamento (unpivot + mapeamento UF)
         df_fato_pmc = processar_tabela_precos(df_raw_pmc, arquivo_pmc, "PMC")
@@ -1325,6 +1501,9 @@ def main():
         # 5. Combinar fato
         df_fato = pd.concat([df_fato_pmc, df_fato_pf], ignore_index=True)
         logging.info(f"Tabela fato combinada: {len(df_fato)} registros.")
+
+        comparar_com_anterior(df_fato, config["diretorio_saida"])
+        df_pis = extrair_pis_cofins(competencia, df_raw_pmc, df_raw_pf)
 
         # 6. Dimensões (dim_medicamento a partir de PMC + PF, chave GGREM)
         df_medicamento = gerar_dimensao_medicamento(df_raw_pmc, df_raw_pf)
@@ -1335,17 +1514,25 @@ def main():
         arquivos = exportar_para_powerbi(
             df_fato, df_medicamento, df_estado, df_calendario,
             config["diretorio_saida"],
+            reprocesso_antigo=reprocesso_antigo,
         )
+        if not df_pis.empty:
+            dir_pis = Path(config["diretorio_saida"]) / "pis_cofins"
+            dir_pis.mkdir(parents=True, exist_ok=True)
+            df_pis.to_parquet(dir_pis / f"pis_cofins_{competencia}.parquet", index=False)
 
-        competencia = extrair_competencia_do_arquivo(arquivo_pmc)
-
-        # 8. Registrar estado (última execução bem-sucedida).
-        estado.update({
-            "ultima_competencia": competencia,
-            "ultima_execucao": datetime.now().isoformat(),
-            "registros_fato": int(len(df_fato)),
-        })
-        salvar_estado(config, estado)
+        # 8. Registrar estado (última execução bem-sucedida). Reprocessar um
+        # mês antigo não faz o estado andar para trás.
+        if not reprocesso_antigo:
+            estado.update({
+                "ultima_competencia": competencia,
+                "ultima_execucao": datetime.now().isoformat(),
+                "registros_fato": int(len(df_fato)),
+                "listas": ids,
+            })
+            salvar_estado(config, estado)
+        gravar_alertas(config)
+        publicar_saida(processado="true", competencia=competencia)
 
         fim = datetime.now()
         duracao = (fim - inicio).total_seconds()

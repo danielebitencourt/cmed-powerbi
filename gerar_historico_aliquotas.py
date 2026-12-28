@@ -115,7 +115,8 @@ def montar_historico(df: pd.DataFrame) -> pd.DataFrame:
             if i + 1 < len(g):
                 prox_inicio = g.loc[i + 1, "VIGENCIA_INICIO"]
                 fim = date.fromordinal(prox_inicio.toordinal() - 1)
-                vigente = 0
+                # Uma alíquota já cadastrada com vigência futura não encerra a atual.
+                vigente = 1 if inicio <= hoje <= fim else 0
             else:
                 fim = ABERTO
                 vigente = 1 if inicio <= hoje else 0

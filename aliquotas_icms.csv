@@ -6,14 +6,13 @@ AM,20%,2023-01-01,RICMS-AM,
 AP,18%,2023-01-01,RICMS-AP,
 BA,"20,5%",2024-01-01,RICMS-BA,
 CE,20%,2024-01-01,RICMS-CE,
-DF,18%,2023-01-01,RICMS-DF (modal),
-DF,20%,2024-01-21,Lei DF 7.326/2023,
+DF,17%,2023-01-01,"Lei DF 1.254/1996, art. 18, II, i","Alíquota própria de medicamentos; a geral do DF é 20%. Início aproximado"
 ES,17%,2023-01-01,RICMS-ES,
 GO,19%,2024-01-01,RICMS-GO,
 MA,22%,2023-01-01,RICMS-MA,Alíquota anterior à Lei MA 2025; início aproximado
 MA,23%,2025-02-23,Lei MA 2025 (22 para 23),
 MG,18%,2023-01-01,RICMS-MG,
-MS,17%,2023-01-01,RICMS-MS,
+MS,17%,2023-01-01,RICMS-MS,Geral sobe para 19% em 2027-03-11 (Lei 6.666/2026); medicamentos fora do aumento segundo a imprensa. Ver icms_pendencias.csv
 MT,17%,2023-01-01,RICMS-MT,
 PA,19%,2024-01-01,RICMS-PA,
 PB,20%,2024-01-01,RICMS-PB,
